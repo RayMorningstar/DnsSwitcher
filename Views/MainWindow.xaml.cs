@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using DnsSwitcher.Services;
@@ -68,6 +69,24 @@ public partial class MainWindow : FluentWindow
         RefreshWindowHeight();
         ScrollPresetListToTop();
     }
+
+    private void OnTitleBarMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Left)
+        {
+            try
+            {
+                DragMove();
+            }
+            catch {}
+        }
+    }
+
+    private void OnMinimizeClicked(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState.Minimized;
+
+    private void OnCloseClicked(object sender, RoutedEventArgs e) =>
+        Close();
 
     private void OnCustomDnsPanelVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e) =>
         RefreshWindowHeight();
