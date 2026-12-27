@@ -34,6 +34,8 @@ public sealed class MainViewModel : ObservableObject
 
     private readonly DnsSpeedTestService _speedTestService;
     private readonly DnsService _dnsService;
+    private readonly DnsVerificationService _verificationService;
+    private readonly StartupService _startupService;
     private readonly List<DnsPresetItemViewModel> _defaultPresetOrder = [];
 
     private NetworkAdapterInfo? _selectedAdapter;
@@ -47,7 +49,16 @@ public sealed class MainViewModel : ObservableObject
     private SolidColorBrush _customValidationForeground = InfoFg;
     private bool _isBusy;
     private bool _isBenchmarking;
+    private bool _isCheckingLeak;
     private bool _minimizeToTray = true;
+    private bool _enableDoH = DnsService.IsWindows11OrLater;
+    private bool _startWithWindows;
+    private bool _suppressStartupSync;
+    private bool _hasLeakStatus;
+    private string _leakStatusText = string.Empty;
+    private SolidColorBrush _leakStatusBackground = InfoBg;
+    private SolidColorBrush _leakStatusBorderBrush = InfoBorder;
+    private SolidColorBrush _leakStatusForeground = InfoFg;
     private string _statusMessage = "Detecting active network adapter...";
     private SolidColorBrush _statusBackground = InfoBg;
     private SolidColorBrush _statusBorderBrush = InfoBorder;
@@ -58,6 +69,8 @@ public sealed class MainViewModel : ObservableObject
     {
         _speedTestService = new DnsSpeedTestService();
         _dnsService = new DnsService(_speedTestService);
+        _verificationService = new DnsVerificationService(_dnsService, _speedTestService);
+        _startupService = new StartupService();
 
         foreach (DnsPreset preset in DnsPresets.AllOptions)
         {
@@ -71,6 +84,7 @@ public sealed class MainViewModel : ObservableObject
 
         RefreshCommand = new AsyncRelayCommand(RefreshAdaptersAsync, () => !IsBusy);
         BenchmarkAllCommand = new AsyncRelayCommand(BenchmarkAllAsync, () => !IsBusy && !IsBenchmarking);
+        CheckLeakCommand = new AsyncRelayCommand(CheckLeakAsync, () => !IsBusy && !IsCheckingLeak && SelectedAdapter is not null);
         ApplyCommand = new AsyncRelayCommand(ApplySelectedAsync, () => CanApply);
         ResetDhcpCommand = new AsyncRelayCommand(ResetToDhcpAsync, () => !IsBusy && SelectedAdapter is not null);
     }
@@ -79,12 +93,14 @@ public sealed class MainViewModel : ObservableObject
 
     public string Title => "DNS Switcher";
     public bool IsElevated { get; }
+    public bool IsWindows11OrLater => DnsService.IsWindows11OrLater;
     public string ElevationStatus { get; }
     public ObservableCollection<NetworkAdapterInfo> Adapters { get; } = [];
     public ObservableCollection<DnsPresetItemViewModel> Presets { get; } = [];
 
     public AsyncRelayCommand RefreshCommand { get; }
     public AsyncRelayCommand BenchmarkAllCommand { get; }
+    public AsyncRelayCommand CheckLeakCommand { get; }
     public AsyncRelayCommand ApplyCommand { get; }
     public AsyncRelayCommand ResetDhcpCommand { get; }
 
@@ -115,6 +131,7 @@ public sealed class MainViewModel : ObservableObject
     }
 
     public bool IsCustomSelected => SelectedPreset?.Kind == DnsPresetKind.Custom;
+    public bool HasAdapters => Adapters.Count > 0;
     public bool HasMultipleAdapters => Adapters.Count > 1;
     public string AdapterName => SelectedAdapter?.Name ?? "No Active Adapter";
     public string AdapterDescription => SelectedAdapter?.Description ?? "Connect to Wi-Fi or Ethernet and click Refresh.";
@@ -126,6 +143,54 @@ public sealed class MainViewModel : ObservableObject
     {
         get => _minimizeToTray;
         set => SetProperty(ref _minimizeToTray, value);
+    }
+
+    public bool EnableDoH
+    {
+        get => _enableDoH;
+        set => SetProperty(ref _enableDoH, value);
+    }
+
+    public bool StartWithWindows
+    {
+        get => _startWithWindows;
+        set
+        {
+            if (SetProperty(ref _startWithWindows, value) && !_suppressStartupSync)
+            {
+                _ = ToggleStartWithWindowsAsync(value);
+            }
+        }
+    }
+
+    public bool HasLeakStatus
+    {
+        get => _hasLeakStatus;
+        private set => SetProperty(ref _hasLeakStatus, value);
+    }
+
+    public string LeakStatusText
+    {
+        get => _leakStatusText;
+        private set => SetProperty(ref _leakStatusText, value);
+    }
+
+    public SolidColorBrush LeakStatusBackground
+    {
+        get => _leakStatusBackground;
+        private set => SetProperty(ref _leakStatusBackground, value);
+    }
+
+    public SolidColorBrush LeakStatusBorderBrush
+    {
+        get => _leakStatusBorderBrush;
+        private set => SetProperty(ref _leakStatusBorderBrush, value);
+    }
+
+    public SolidColorBrush LeakStatusForeground
+    {
+        get => _leakStatusForeground;
+        private set => SetProperty(ref _leakStatusForeground, value);
     }
 
     public string? ActiveModeId => SelectedAdapter switch
@@ -250,8 +315,22 @@ public sealed class MainViewModel : ObservableObject
                 OnPropertyChanged(nameof(CanApply));
                 RefreshCommand.RaiseCanExecuteChanged();
                 BenchmarkAllCommand.RaiseCanExecuteChanged();
+                CheckLeakCommand.RaiseCanExecuteChanged();
                 ApplyCommand.RaiseCanExecuteChanged();
                 ResetDhcpCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool IsCheckingLeak
+    {
+        get => _isCheckingLeak;
+        private set
+        {
+            if (SetProperty(ref _isCheckingLeak, value))
+            {
+                OnPropertyChanged(nameof(IsOperationActive));
+                CheckLeakCommand.RaiseCanExecuteChanged();
             }
         }
     }
@@ -269,7 +348,7 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    public bool IsOperationActive => IsBusy || IsBenchmarking;
+    public bool IsOperationActive => IsBusy || IsBenchmarking || IsCheckingLeak;
 
     public bool CanApply =>
         !IsBusy &&
@@ -307,7 +386,55 @@ public sealed class MainViewModel : ObservableObject
         private set => SetProperty(ref _statusSymbol, value);
     }
 
-    public Task InitializeAsync() => RefreshAdaptersAsync();
+    public async Task InitializeAsync()
+    {
+        await SyncStartupStateAsync();
+        await RefreshAdaptersAsync();
+    }
+
+    private async Task SyncStartupStateAsync()
+    {
+        try
+        {
+            bool enabled = await _startupService.IsAutoStartEnabledAsync();
+            _suppressStartupSync = true;
+            StartWithWindows = enabled;
+        }
+        catch {}
+        finally
+        {
+            _suppressStartupSync = false;
+        }
+    }
+
+    private async Task ToggleStartWithWindowsAsync(bool enable)
+    {
+        try
+        {
+            bool ok = await _startupService.SetAutoStartAsync(enable);
+            if (!ok)
+            {
+                _suppressStartupSync = true;
+                StartWithWindows = !enable;
+                _suppressStartupSync = false;
+                SetStatus(StatusTone.Error, "Failed to update Windows startup task.");
+                return;
+            }
+
+            SetStatus(
+                StatusTone.Success,
+                enable
+                    ? "Start with Windows enabled (starts minimized in tray)."
+                    : "Start with Windows disabled.");
+        }
+        catch (Exception ex)
+        {
+            _suppressStartupSync = true;
+            StartWithWindows = !enable;
+            _suppressStartupSync = false;
+            SetStatus(StatusTone.Error, $"Startup task error: {ex.Message}");
+        }
+    }
 
     private async Task RefreshAdaptersAsync()
     {
@@ -317,13 +444,14 @@ public sealed class MainViewModel : ObservableObject
         try
         {
             int? previousIndex = SelectedAdapter?.InterfaceIndex;
-            IReadOnlyList<NetworkAdapterInfo> found = await _dnsService.GetActiveAdaptersAsync();
+            IReadOnlyList<NetworkAdapterInfo> found = await _dnsService.GetAllActiveAdaptersAsync();
 
             Adapters.Clear();
             foreach (NetworkAdapterInfo adapter in found)
             {
                 Adapters.Add(adapter);
             }
+            OnPropertyChanged(nameof(HasAdapters));
             OnPropertyChanged(nameof(HasMultipleAdapters));
 
             NetworkAdapterInfo? nextSelection = previousIndex is not null
@@ -443,6 +571,52 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
+    private async Task CheckLeakAsync()
+    {
+        if (SelectedAdapter is null)
+        {
+            return;
+        }
+
+        IsCheckingLeak = true;
+        SetStatus(StatusTone.Info, "Checking DNS leak and DoH encryption status...");
+
+        try
+        {
+            DnsVerificationReport report = await _verificationService.VerifyAsync(SelectedAdapter);
+            LeakStatusText = report.Summary;
+            HasLeakStatus = true;
+
+            if (report.IsReachable && report.IsDnsResolved)
+            {
+                LeakStatusBackground = report.IsDoHActive ? SuccessBg : InfoBg;
+                LeakStatusBorderBrush = report.IsDoHActive ? SuccessBorder : InfoBorder;
+                LeakStatusForeground = report.IsDoHActive ? SuccessFg : InfoFg;
+                SetStatus(report.IsDoHActive ? StatusTone.Success : StatusTone.Info, report.Summary);
+            }
+            else
+            {
+                LeakStatusBackground = WarnBg;
+                LeakStatusBorderBrush = WarnBorder;
+                LeakStatusForeground = WarnFg;
+                SetStatus(StatusTone.Warning, report.Summary);
+            }
+        }
+        catch (Exception ex)
+        {
+            LeakStatusText = $"Verification error: {ex.Message}";
+            LeakStatusBackground = ErrorBg;
+            LeakStatusBorderBrush = ErrorBorder;
+            LeakStatusForeground = ErrorFg;
+            HasLeakStatus = true;
+            SetStatus(StatusTone.Error, LeakStatusText);
+        }
+        finally
+        {
+            IsCheckingLeak = false;
+        }
+    }
+
     private async Task ApplySelectedAsync()
     {
         if (IsBusy || SelectedAdapter is null || SelectedPreset is null)
@@ -461,8 +635,9 @@ public sealed class MainViewModel : ObservableObject
                     CustomPrimaryIpv4,
                     CustomSecondaryIpv4,
                     CustomPrimaryIpv6,
-                    CustomSecondaryIpv6)
-                : await _dnsService.ApplyPresetAsync(SelectedAdapter, SelectedPreset.Preset);
+                    CustomSecondaryIpv6,
+                    EnableDoH)
+                : await _dnsService.ApplyPresetAsync(SelectedAdapter, SelectedPreset.Preset, EnableDoH);
 
             if (result.UpdatedAdapter is not null)
             {
@@ -472,6 +647,7 @@ public sealed class MainViewModel : ObservableObject
 
             if (result.Success)
             {
+                HasLeakStatus = false;
                 SetStatus(StatusTone.Success, result.Message);
             }
             else if (result.RolledBack)
@@ -512,6 +688,10 @@ public sealed class MainViewModel : ObservableObject
                 RequestScrollToTop?.Invoke(this, EventArgs.Empty);
             }
 
+            if (result.Success)
+            {
+                HasLeakStatus = false;
+            }
             SetStatus(result.Success ? StatusTone.Success : StatusTone.Error, result.Message);
         }
         catch (Exception ex)
@@ -554,6 +734,7 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(ActiveIpv6Display));
         OnPropertyChanged(nameof(ActiveModeId));
         OnPropertyChanged(nameof(CanApply));
+        CheckLeakCommand.RaiseCanExecuteChanged();
         ResetDhcpCommand.RaiseCanExecuteChanged();
         ApplyCommand.RaiseCanExecuteChanged();
 

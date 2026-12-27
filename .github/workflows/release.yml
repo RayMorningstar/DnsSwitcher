@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+  schedule:
+    - cron: '0 19 29 12 *'
 
 permissions:
   contents: write
@@ -15,20 +18,55 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare release tag
+        id: tag_step
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+            "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "skip_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+
+          git fetch --tags --force
+          $targetTag = "v1.1.0"
+          $exists = git rev-parse -q --verify "refs/tags/$targetTag" 2>$null
+          if ($LASTEXITCODE -eq 0 -and $exists) {
+            Write-Host "Tag $targetTag already exists. Skipping release."
+            "skip_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a $targetTag -m "Release $targetTag"
+          git push origin $targetTag
+
+          "release_tag=$targetTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "skip_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Setup .NET 9 SDK
+        if: steps.tag_step.outputs.skip_release != 'true'
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '9.0.x'
 
       - name: Restore dependencies
+        if: steps.tag_step.outputs.skip_release != 'true'
         run: dotnet restore DnsSwitcher.csproj
 
       - name: Publish single-file executable
+        if: steps.tag_step.outputs.skip_release != 'true'
         run: dotnet publish DnsSwitcher.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish
 
       - name: Create GitHub Release
+        if: steps.tag_step.outputs.skip_release != 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.tag_step.outputs.release_tag }}
           files: publish/DnsSwitcher.exe
           generate_release_notes: true

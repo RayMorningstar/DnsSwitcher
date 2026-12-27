@@ -16,7 +16,11 @@ public partial class MainWindow : FluentWindow
     private readonly TrayService _trayService;
     private bool _isExplicitExit;
 
-    public MainWindow()
+    public MainWindow() : this(startMinimized: false)
+    {
+    }
+
+    public MainWindow(bool startMinimized)
     {
         InitializeComponent();
         _viewModel = new MainViewModel();
@@ -30,7 +34,17 @@ public partial class MainWindow : FluentWindow
 
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         _viewModel.RequestScrollToTop += OnRequestScrollToTop;
-        Loaded += OnWindowLoaded;
+
+        if (startMinimized)
+        {
+            WindowState = WindowState.Minimized;
+            ShowInTaskbar = false;
+            _ = InitializeAsyncCore();
+        }
+        else
+        {
+            Loaded += OnWindowLoaded;
+        }
     }
 
     protected override void OnStateChanged(EventArgs e)
@@ -64,6 +78,11 @@ public partial class MainWindow : FluentWindow
     private async void OnWindowLoaded(object sender, RoutedEventArgs e)
     {
         Loaded -= OnWindowLoaded;
+        await InitializeAsyncCore();
+    }
+
+    private async Task InitializeAsyncCore()
+    {
         await _viewModel.InitializeAsync();
         SyncTrayStatus();
         RefreshWindowHeight();
@@ -154,6 +173,7 @@ public partial class MainWindow : FluentWindow
 
     private void RestoreFromTray()
     {
+        ShowInTaskbar = true;
         Show();
         if (WindowState == WindowState.Minimized)
         {

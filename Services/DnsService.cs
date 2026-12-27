@@ -12,6 +12,9 @@ namespace DnsSwitcher.Services;
 
 public sealed class DnsService
 {
+    public const int AllAdaptersInterfaceIndex = -1;
+    private const int Windows11MinBuild = 22000;
+
     private static readonly HttpClient HttpProbeClient = new()
     {
         Timeout = TimeSpan.FromSeconds(5)
@@ -33,8 +36,49 @@ public sealed class DnsService
     [DllImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache")]
     private static extern bool DnsFlushResolverCacheNative();
 
+    public static bool IsWindows11OrLater =>
+        Environment.OSVersion.Version.Major > 10 ||
+        (Environment.OSVersion.Version.Major == 10 && Environment.OSVersion.Version.Build >= Windows11MinBuild);
+
+    public IReadOnlyList<NetworkAdapterInfo> GetAllActiveAdapters()
+    {
+        List<NetworkAdapterInfo> realAdapters = GetActiveAdaptersInternal(requireIpv4Support: true);
+        if (realAdapters.Count == 0)
+        {
+            return realAdapters;
+        }
+
+        NetworkAdapterInfo primary = realAdapters[0];
+        NetworkAdapterInfo allOption = new(
+            InterfaceIndex: AllAdaptersInterfaceIndex,
+            InterfaceGuid: string.Empty,
+            Name: "All Active Adapters",
+            Description: $"{realAdapters.Count} operational adapter(s) • Primary: {primary.Name}",
+            IsUp: true,
+            IsPhysical: true,
+            IsVirtual: false,
+            HasDefaultRoute: primary.HasDefaultRoute,
+            RouteMetric: primary.RouteMetric,
+            IsIpv6Enabled: realAdapters.Any(a => a.IsIpv6Enabled),
+            IsStaticIpv4: primary.IsStaticIpv4,
+            IsStaticIpv6: primary.IsStaticIpv6,
+            ActiveIpv4Dns: primary.ActiveIpv4Dns,
+            ActiveIpv6Dns: primary.ActiveIpv6Dns,
+            DhcpDefaultIpv4Dns: primary.DhcpDefaultIpv4Dns,
+            IsVpnActive: realAdapters.Any(a => a.IsVpnActive),
+            VpnWarning: primary.VpnWarning,
+            MatchedPreset: primary.MatchedPreset,
+            IsAllAdaptersOption: true,
+            IsDoHActive: primary.IsDoHActive);
+
+        return [.. realAdapters, allOption];
+    }
+
+    public Task<IReadOnlyList<NetworkAdapterInfo>> GetAllActiveAdaptersAsync(CancellationToken cancellationToken = default)
+        => Task.Run(() => GetAllActiveAdapters(), cancellationToken);
+
     public Task<IReadOnlyList<NetworkAdapterInfo>> GetActiveAdaptersAsync(CancellationToken cancellationToken = default)
-        => Task.Run(() => GetActiveAdaptersInternal(), cancellationToken);
+        => Task.Run<IReadOnlyList<NetworkAdapterInfo>>(() => GetActiveAdaptersInternal(requireIpv4Support: false), cancellationToken);
 
     public async Task<NetworkAdapterInfo?> GetPrimaryAdapterAsync(CancellationToken cancellationToken = default)
     {
@@ -60,6 +104,7 @@ public sealed class DnsService
     public async Task<DnsApplyResult> ApplyPresetAsync(
         NetworkAdapterInfo adapter,
         DnsPreset preset,
+        bool enableDoH = false,
         CancellationToken cancellationToken = default)
     {
         if (preset.Kind == DnsPresetKind.AutomaticDhcp)
@@ -78,6 +123,9 @@ public sealed class DnsService
             preset.SecondaryIpv4,
             preset.PrimaryIpv6,
             preset.SecondaryIpv6,
+            enableDoH,
+            preset.PrimaryDoHTemplate,
+            preset.SecondaryDoHTemplate,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -87,6 +135,9 @@ public sealed class DnsService
         string? secondaryIpv4 = null,
         string? primaryIpv6 = null,
         string? secondaryIpv6 = null,
+        bool enableDoH = false,
+        string? primaryDohTemplate = null,
+        string? secondaryDohTemplate = null,
         CancellationToken cancellationToken = default)
     {
         if (!ValidationService.TryValidateIpv4(primaryIpv4, out IPAddress? parsedPrimaryV4) || parsedPrimaryV4 is null)
@@ -131,31 +182,82 @@ public sealed class DnsService
             }
         }
 
-        DnsConfigurationSnapshot snapshot = CaptureSnapshot(adapter);
+        if (enableDoH && string.IsNullOrWhiteSpace(primaryDohTemplate))
+        {
+            DnsPreset? matched = DnsPresets.FindMatchingPreset([normalizedPrimaryV4]);
+            primaryDohTemplate = matched?.PrimaryDoHTemplate;
+            secondaryDohTemplate ??= matched?.SecondaryDoHTemplate;
+        }
+
+        List<NetworkAdapterInfo> targets = ResolveTargetAdapters(adapter);
+        if (targets.Count == 0)
+        {
+            return new DnsApplyResult(false, "No active network adapters found.", false, false, adapter);
+        }
+
+        List<(NetworkAdapterInfo Target, DnsConfigurationSnapshot Snapshot)> snapshots = targets
+            .Select(t => (t, CaptureSnapshot(t)))
+            .ToList();
+
         bool usedIpv4OnlyFallback = false;
+        bool applyDoHNow = enableDoH && IsWindows11OrLater && !string.IsNullOrWhiteSpace(primaryDohTemplate);
 
         try
         {
-            await SetInterfaceDnsServersAsync(adapter.Name, "ipv4", normalizedPrimaryV4, normalizedSecondaryV4, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (adapter.IsIpv6Enabled && !string.IsNullOrWhiteSpace(normalizedPrimaryV6))
+            if (applyDoHNow)
             {
-                try
+                await RegisterDoHTemplatesAsync(
+                    normalizedPrimaryV4,
+                    normalizedSecondaryV4,
+                    normalizedPrimaryV6,
+                    normalizedSecondaryV6,
+                    primaryDohTemplate!,
+                    secondaryDohTemplate ?? primaryDohTemplate!,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            foreach (NetworkAdapterInfo target in targets)
+            {
+                await SetInterfaceDnsServersAsync(target.Name, "ipv4", normalizedPrimaryV4, normalizedSecondaryV4, cancellationToken)
+                    .ConfigureAwait(false);
+
+                bool v6Applied = false;
+                if (target.IsIpv6Enabled && !string.IsNullOrWhiteSpace(normalizedPrimaryV6))
                 {
-                    await SetInterfaceDnsServersAsync(adapter.Name, "ipv6", normalizedPrimaryV6, normalizedSecondaryV6, cancellationToken)
-                        .ConfigureAwait(false);
+                    try
+                    {
+                        await SetInterfaceDnsServersAsync(target.Name, "ipv6", normalizedPrimaryV6, normalizedSecondaryV6, cancellationToken)
+                            .ConfigureAwait(false);
+                        v6Applied = true;
+                    }
+                    catch
+                    {
+                        usedIpv4OnlyFallback = true;
+                    }
                 }
-                catch
+
+                if (applyDoHNow)
                 {
-                    usedIpv4OnlyFallback = true;
+                    SetInterfaceDoHRegistry(
+                        target.InterfaceGuid,
+                        normalizedPrimaryV4,
+                        normalizedSecondaryV4,
+                        v6Applied ? normalizedPrimaryV6 : null,
+                        v6Applied ? normalizedSecondaryV6 : null,
+                        primaryDohTemplate!,
+                        secondaryDohTemplate ?? primaryDohTemplate!);
+                }
+                else
+                {
+                    ClearInterfaceDoHOverrides(target.InterfaceGuid);
                 }
             }
 
             await FlushDnsCacheAsync(cancellationToken).ConfigureAwait(false);
             await Task.Delay(600, cancellationToken).ConfigureAwait(false);
 
-            NetworkAdapterInfo? refreshed = await FindAdapterByIndexAsync(adapter.InterfaceIndex, cancellationToken)
+            NetworkAdapterInfo primaryTarget = targets[0];
+            NetworkAdapterInfo? refreshed = await FindAdapterByIndexAsync(primaryTarget.InterfaceIndex, cancellationToken)
                 .ConfigureAwait(false);
 
             bool appliedMatch = refreshed is not null &&
@@ -166,9 +268,11 @@ public sealed class DnsService
 
             if (!dnsVerified)
             {
-                await RestoreSnapshotAsync(adapter, snapshot, cancellationToken).ConfigureAwait(false);
-                NetworkAdapterInfo? restored = await FindAdapterByIndexAsync(adapter.InterfaceIndex, cancellationToken)
-                    .ConfigureAwait(false);
+                await RestoreAllSnapshotsAsync(snapshots, cancellationToken).ConfigureAwait(false);
+                NetworkAdapterInfo? restored = adapter.IsAllAdaptersOption
+                    ? (await GetAllActiveAdaptersAsync(cancellationToken).ConfigureAwait(false)).FirstOrDefault(a => a.IsAllAdaptersOption)
+                    : await FindAdapterByIndexAsync(primaryTarget.InterfaceIndex, cancellationToken).ConfigureAwait(false);
+
                 return new DnsApplyResult(
                     false,
                     "Post-apply DNS or internet verification failed. Previous DNS settings were restored.",
@@ -177,20 +281,25 @@ public sealed class DnsService
                     restored);
             }
 
-            return new DnsApplyResult(
-                true,
-                usedIpv4OnlyFallback
-                    ? "IPv4 DNS applied and verified (IPv6 skipped on this adapter)."
-                    : "DNS configuration applied and verified.",
-                false,
-                usedIpv4OnlyFallback,
-                refreshed);
+            NetworkAdapterInfo? finalUpdated = adapter.IsAllAdaptersOption
+                ? (await GetAllActiveAdaptersAsync(cancellationToken).ConfigureAwait(false)).FirstOrDefault(a => a.IsAllAdaptersOption)
+                : refreshed;
+
+            string scopeText = adapter.IsAllAdaptersOption ? $" on {targets.Count} adapter(s)" : string.Empty;
+            string dohNote = applyDoHNow ? " (DoH enabled)" : string.Empty;
+            string message = usedIpv4OnlyFallback
+                ? $"IPv4 DNS applied{scopeText}{dohNote} and verified (IPv6 skipped)."
+                : $"DNS configuration applied{scopeText}{dohNote} and verified.";
+
+            return new DnsApplyResult(true, message, false, usedIpv4OnlyFallback, finalUpdated);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            await RestoreSnapshotAsync(adapter, snapshot, cancellationToken).ConfigureAwait(false);
-            NetworkAdapterInfo? restored = await FindAdapterByIndexAsync(adapter.InterfaceIndex, cancellationToken)
-                .ConfigureAwait(false);
+            await RestoreAllSnapshotsAsync(snapshots, cancellationToken).ConfigureAwait(false);
+            NetworkAdapterInfo? restored = adapter.IsAllAdaptersOption
+                ? (await GetAllActiveAdaptersAsync(cancellationToken).ConfigureAwait(false)).FirstOrDefault(a => a.IsAllAdaptersOption)
+                : await FindAdapterByIndexAsync(targets[0].InterfaceIndex, cancellationToken).ConfigureAwait(false);
+
             return new DnsApplyResult(
                 false,
                 $"Failed to apply DNS ({ex.Message}). Previous DNS settings were restored.",
@@ -204,28 +313,42 @@ public sealed class DnsService
         NetworkAdapterInfo adapter,
         CancellationToken cancellationToken = default)
     {
+        List<NetworkAdapterInfo> targets = ResolveTargetAdapters(adapter);
+        if (targets.Count == 0)
+        {
+            return new DnsApplyResult(false, "No active network adapters found.", false, false, adapter);
+        }
+
         try
         {
-            await SetInterfaceDhcpAsync(adapter.Name, "ipv4", cancellationToken).ConfigureAwait(false);
-            if (adapter.IsIpv6Enabled)
+            foreach (NetworkAdapterInfo target in targets)
             {
-                try
+                await SetInterfaceDhcpAsync(target.Name, "ipv4", cancellationToken).ConfigureAwait(false);
+                if (target.IsIpv6Enabled)
                 {
-                    await SetInterfaceDhcpAsync(adapter.Name, "ipv6", cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await SetInterfaceDhcpAsync(target.Name, "ipv6", cancellationToken).ConfigureAwait(false);
+                    }
+                    catch {}
                 }
-                catch {}
+
+                ClearInterfaceDoHOverrides(target.InterfaceGuid);
             }
 
             await FlushDnsCacheAsync(cancellationToken).ConfigureAwait(false);
             await Task.Delay(600, cancellationToken).ConfigureAwait(false);
 
-            NetworkAdapterInfo? refreshed = await FindAdapterByIndexAsync(adapter.InterfaceIndex, cancellationToken)
-                .ConfigureAwait(false);
-            bool online = await TestHttpsConnectivityAsync(cancellationToken).ConfigureAwait(false);
+            NetworkAdapterInfo? refreshed = adapter.IsAllAdaptersOption
+                ? (await GetAllActiveAdaptersAsync(cancellationToken).ConfigureAwait(false)).FirstOrDefault(a => a.IsAllAdaptersOption)
+                : await FindAdapterByIndexAsync(targets[0].InterfaceIndex, cancellationToken).ConfigureAwait(false);
 
+            bool online = await TestHttpsConnectivityAsync(cancellationToken).ConfigureAwait(false);
+            string scopeText = adapter.IsAllAdaptersOption ? $" on {targets.Count} adapter(s)" : string.Empty;
             string message = online
-                ? "DNS reset to Automatic (DHCP) and connectivity verified."
-                : "DNS reset to Automatic (DHCP), but internet check failed.";
+                ? $"DNS reset to Automatic (DHCP){scopeText} and connectivity verified."
+                : $"DNS reset to Automatic (DHCP){scopeText}, but internet check failed.";
+
             return new DnsApplyResult(true, message, false, false, refreshed);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -259,6 +382,152 @@ public sealed class DnsService
         return false;
     }
 
+    public static bool IsInterfaceDoHActive(string interfaceGuid, IReadOnlyList<string> activeIpv4Dns)
+    {
+        if (string.IsNullOrWhiteSpace(interfaceGuid) || activeIpv4Dns.Count == 0)
+        {
+            return false;
+        }
+
+        string basePath = $@"SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\{interfaceGuid}\DohInterfaceSettings\Doh";
+        try
+        {
+            using RegistryKey? dohKey = Registry.LocalMachine.OpenSubKey(basePath);
+            if (dohKey is null)
+            {
+                return false;
+            }
+
+            foreach (string ip in activeIpv4Dns)
+            {
+                using RegistryKey? serverKey = dohKey.OpenSubKey(ip);
+                if (serverKey?.GetValue("DohFlags") is int flags && (flags == 1 || flags == 2))
+                {
+                    return true;
+                }
+            }
+        }
+        catch {}
+
+        return false;
+    }
+
+    private List<NetworkAdapterInfo> ResolveTargetAdapters(NetworkAdapterInfo adapter)
+    {
+        if (!adapter.IsAllAdaptersOption)
+        {
+            return [adapter];
+        }
+
+        return GetActiveAdaptersInternal(requireIpv4Support: true);
+    }
+
+    private static async Task RegisterDoHTemplatesAsync(
+        string primaryV4,
+        string? secondaryV4,
+        string? primaryV6,
+        string? secondaryV6,
+        string primaryTemplate,
+        string secondaryTemplate,
+        CancellationToken cancellationToken)
+    {
+        List<(string Ip, string Template)> entries = [(primaryV4, primaryTemplate)];
+        if (!string.IsNullOrWhiteSpace(secondaryV4))
+        {
+            entries.Add((secondaryV4, secondaryTemplate));
+        }
+        if (!string.IsNullOrWhiteSpace(primaryV6))
+        {
+            entries.Add((primaryV6, primaryTemplate));
+        }
+        if (!string.IsNullOrWhiteSpace(secondaryV6))
+        {
+            entries.Add((secondaryV6, secondaryTemplate));
+        }
+
+        foreach ((string ip, string template) in entries)
+        {
+            string args = $"dns add encryption server={ip} dohtemplate={template} autoupgrade=yes udpfallback=no";
+            (int exitCode, _, _) = await RunSilentProcessAsync("netsh.exe", args, cancellationToken).ConfigureAwait(false);
+            if (exitCode != 0)
+            {
+                string psCommand =
+                    $"if (Get-DnsClientDohServerAddress -ServerAddress '{ip}' -ErrorAction SilentlyContinue) {{ " +
+                    $"Set-DnsClientDohServerAddress -ServerAddress '{ip}' -DohTemplate '{template}' -AllowFallbackToUdp $false -AutoUpgrade $true -ErrorAction SilentlyContinue }} " +
+                    $"else {{ Add-DnsClientDohServerAddress -ServerAddress '{ip}' -DohTemplate '{template}' -AllowFallbackToUdp $false -AutoUpgrade $true -ErrorAction SilentlyContinue }}";
+                await RunSilentProcessAsync(
+                    "powershell.exe",
+                    $"-NoProfile -ExecutionPolicy Bypass -Command \"{psCommand}\"",
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static void SetInterfaceDoHRegistry(
+        string interfaceGuid,
+        string primaryV4,
+        string? secondaryV4,
+        string? primaryV6,
+        string? secondaryV6,
+        string primaryTemplate,
+        string secondaryTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(interfaceGuid))
+        {
+            return;
+        }
+
+        ClearInterfaceDoHOverrides(interfaceGuid);
+
+        WriteDohServerKey(interfaceGuid, "Doh", primaryV4, primaryTemplate);
+        if (!string.IsNullOrWhiteSpace(secondaryV4))
+        {
+            WriteDohServerKey(interfaceGuid, "Doh", secondaryV4, secondaryTemplate);
+        }
+        if (!string.IsNullOrWhiteSpace(primaryV6))
+        {
+            WriteDohServerKey(interfaceGuid, "Doh6", primaryV6, primaryTemplate);
+        }
+        if (!string.IsNullOrWhiteSpace(secondaryV6))
+        {
+            WriteDohServerKey(interfaceGuid, "Doh6", secondaryV6, secondaryTemplate);
+        }
+    }
+
+    private static void WriteDohServerKey(string interfaceGuid, string familySubKey, string serverIp, string dohTemplate)
+    {
+        string path = $@"SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\{interfaceGuid}\DohInterfaceSettings\{familySubKey}\{serverIp}";
+        try
+        {
+            using RegistryKey key = Registry.LocalMachine.CreateSubKey(path, writable: true);
+            key.SetValue("DohFlags", 1, RegistryValueKind.DWord);
+            key.SetValue("DohTemplate", dohTemplate, RegistryValueKind.String);
+        }
+        catch {}
+    }
+
+    private static void ClearInterfaceDoHOverrides(string interfaceGuid)
+    {
+        if (string.IsNullOrWhiteSpace(interfaceGuid))
+        {
+            return;
+        }
+
+        string basePath = $@"SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\{interfaceGuid}\DohInterfaceSettings";
+        try
+        {
+            using RegistryKey? settingsKey = Registry.LocalMachine.OpenSubKey(basePath, writable: true);
+            if (settingsKey is null)
+            {
+                return;
+            }
+
+            settingsKey.DeleteSubKeyTree("Doh", throwOnMissingSubKey: false);
+            settingsKey.DeleteSubKeyTree("Doh6", throwOnMissingSubKey: false);
+        }
+        catch {}
+    }
+
     private async Task<bool> VerifyDnsAndWebAsync(string dnsServerIp, CancellationToken cancellationToken)
     {
         bool dnsOk = false;
@@ -284,6 +553,17 @@ public sealed class DnsService
         }
 
         return await TestHttpsConnectivityAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task RestoreAllSnapshotsAsync(
+        List<(NetworkAdapterInfo Target, DnsConfigurationSnapshot Snapshot)> snapshots,
+        CancellationToken cancellationToken)
+    {
+        foreach ((NetworkAdapterInfo target, DnsConfigurationSnapshot snapshot) in snapshots)
+        {
+            await RestoreSnapshotAsync(target, snapshot, cancellationToken).ConfigureAwait(false);
+        }
+        await FlushDnsCacheAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task RestoreSnapshotAsync(
@@ -317,10 +597,13 @@ public sealed class DnsService
                     await SetInterfaceDhcpAsync(adapter.Name, "ipv6", cancellationToken).ConfigureAwait(false);
                 }
             }
+
+            if (!snapshot.WasDoHActive)
+            {
+                ClearInterfaceDoHOverrides(adapter.InterfaceGuid);
+            }
         }
         catch {}
-
-        await FlushDnsCacheAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static DnsConfigurationSnapshot CaptureSnapshot(NetworkAdapterInfo adapter) =>
@@ -328,7 +611,8 @@ public sealed class DnsService
             WasStaticIpv4: adapter.IsStaticIpv4,
             PreviousIpv4Dns: adapter.ActiveIpv4Dns,
             WasStaticIpv6: adapter.IsStaticIpv6,
-            PreviousIpv6Dns: adapter.ActiveIpv6Dns);
+            PreviousIpv6Dns: adapter.ActiveIpv6Dns,
+            WasDoHActive: adapter.IsDoHActive);
 
     private static async Task SetInterfaceDnsServersAsync(
         string adapterName,
@@ -413,7 +697,7 @@ public sealed class DnsService
         return adapters.FirstOrDefault(a => a.InterfaceIndex == interfaceIndex);
     }
 
-    private static IReadOnlyList<NetworkAdapterInfo> GetActiveAdaptersInternal()
+    private static List<NetworkAdapterInfo> GetActiveAdaptersInternal(bool requireIpv4Support)
     {
         Dictionary<int, int> defaultRouteMetrics = QueryIpv4DefaultRouteMetrics();
         Dictionary<int, bool> physicalFlags = QueryWmiPhysicalFlags();
@@ -426,6 +710,11 @@ public sealed class DnsService
         {
             if (nic.OperationalStatus != OperationalStatus.Up ||
                 nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+            {
+                continue;
+            }
+
+            if (requireIpv4Support && !nic.Supports(NetworkInterfaceComponent.IPv4))
             {
                 continue;
             }
@@ -540,6 +829,7 @@ public sealed class DnsService
 
         DnsPreset? matched = DnsPresets.FindMatchingPreset(activeV4.Concat(activeV6));
         bool ipv6Supported = nic.Supports(NetworkInterfaceComponent.IPv6);
+        bool isDoHActive = IsInterfaceDoHActive(nic.Id, activeV4);
 
         return new NetworkAdapterInfo(
             InterfaceIndex: ifIndex,
@@ -559,7 +849,9 @@ public sealed class DnsService
             DhcpDefaultIpv4Dns: dhcpV4,
             IsVpnActive: isVpnActive,
             VpnWarning: vpnWarning,
-            MatchedPreset: matched);
+            MatchedPreset: matched,
+            IsAllAdaptersOption: false,
+            IsDoHActive: isDoHActive);
     }
 
     private static (bool IsStatic, string? DhcpPrimaryIpv4) ReadInterfaceRegistryDns(

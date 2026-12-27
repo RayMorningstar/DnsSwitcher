@@ -20,8 +20,12 @@ public sealed record DnsPreset(
     byte AccentR,
     byte AccentG,
     byte AccentB,
-    DnsPresetKind Kind)
+    DnsPresetKind Kind,
+    string? PrimaryDoHTemplate = null,
+    string? SecondaryDoHTemplate = null)
 {
+    public bool SupportsDoH => !string.IsNullOrWhiteSpace(PrimaryDoHTemplate);
+
     public string DisplayTitle => string.IsNullOrWhiteSpace(Description)
         ? Name
         : $"{Name} ({Description})";
@@ -51,7 +55,9 @@ public static class DnsPresets
             AccentR: 134,
             AccentG: 239,
             AccentB: 172,
-            Kind: DnsPresetKind.Preset),
+            Kind: DnsPresetKind.Preset,
+            PrimaryDoHTemplate: "https://dns.adguard-dns.com/dns-query",
+            SecondaryDoHTemplate: "https://dns.adguard-dns.com/dns-query"),
         new DnsPreset(
             Id: "2",
             GroupName: "[AdGuard DNS]",
@@ -65,7 +71,9 @@ public static class DnsPresets
             AccentR: 34,
             AccentG: 197,
             AccentB: 94,
-            Kind: DnsPresetKind.Preset),
+            Kind: DnsPresetKind.Preset,
+            PrimaryDoHTemplate: "https://family.adguard-dns.com/dns-query",
+            SecondaryDoHTemplate: "https://family.adguard-dns.com/dns-query"),
         new DnsPreset(
             Id: "3",
             GroupName: "[AdGuard DNS]",
@@ -79,7 +87,9 @@ public static class DnsPresets
             AccentR: 22,
             AccentG: 163,
             AccentB: 74,
-            Kind: DnsPresetKind.Preset),
+            Kind: DnsPresetKind.Preset,
+            PrimaryDoHTemplate: "https://unfiltered.adguard-dns.com/dns-query",
+            SecondaryDoHTemplate: "https://unfiltered.adguard-dns.com/dns-query"),
         new DnsPreset(
             Id: "4",
             GroupName: "[Cloudflare DNS]",
@@ -93,7 +103,9 @@ public static class DnsPresets
             AccentR: 216,
             AccentG: 180,
             AccentB: 254,
-            Kind: DnsPresetKind.Preset),
+            Kind: DnsPresetKind.Preset,
+            PrimaryDoHTemplate: "https://cloudflare-dns.com/dns-query",
+            SecondaryDoHTemplate: "https://cloudflare-dns.com/dns-query"),
         new DnsPreset(
             Id: "5",
             GroupName: "[Cloudflare DNS]",
@@ -107,7 +119,9 @@ public static class DnsPresets
             AccentR: 192,
             AccentG: 132,
             AccentB: 252,
-            Kind: DnsPresetKind.Preset),
+            Kind: DnsPresetKind.Preset,
+            PrimaryDoHTemplate: "https://security.cloudflare-dns.com/dns-query",
+            SecondaryDoHTemplate: "https://security.cloudflare-dns.com/dns-query"),
         new DnsPreset(
             Id: "6",
             GroupName: "[Cloudflare DNS]",
@@ -121,7 +135,9 @@ public static class DnsPresets
             AccentR: 168,
             AccentG: 85,
             AccentB: 247,
-            Kind: DnsPresetKind.Preset),
+            Kind: DnsPresetKind.Preset,
+            PrimaryDoHTemplate: "https://family.cloudflare-dns.com/dns-query",
+            SecondaryDoHTemplate: "https://family.cloudflare-dns.com/dns-query"),
         new DnsPreset(
             Id: "7",
             GroupName: "[Google & Quad9 DNS]",
@@ -135,7 +151,9 @@ public static class DnsPresets
             AccentR: 253,
             AccentG: 224,
             AccentB: 71,
-            Kind: DnsPresetKind.Preset),
+            Kind: DnsPresetKind.Preset,
+            PrimaryDoHTemplate: "https://dns.google/dns-query",
+            SecondaryDoHTemplate: "https://dns.google/dns-query"),
         new DnsPreset(
             Id: "8",
             GroupName: "[Google & Quad9 DNS]",
@@ -149,7 +167,9 @@ public static class DnsPresets
             AccentR: 245,
             AccentG: 158,
             AccentB: 11,
-            Kind: DnsPresetKind.Preset)
+            Kind: DnsPresetKind.Preset,
+            PrimaryDoHTemplate: "https://dns.quad9.net/dns-query",
+            SecondaryDoHTemplate: "https://dns.quad9.net/dns-query")
     ];
 
     public static DnsPreset CustomOption { get; } = new(

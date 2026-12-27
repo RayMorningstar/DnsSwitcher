@@ -18,13 +18,16 @@ public sealed record NetworkAdapterInfo(
     string? DhcpDefaultIpv4Dns,
     bool IsVpnActive,
     string? VpnWarning,
-    DnsPreset? MatchedPreset);
+    DnsPreset? MatchedPreset,
+    bool IsAllAdaptersOption = false,
+    bool IsDoHActive = false);
 
 public sealed record DnsConfigurationSnapshot(
     bool WasStaticIpv4,
     IReadOnlyList<string> PreviousIpv4Dns,
     bool WasStaticIpv6,
-    IReadOnlyList<string> PreviousIpv6Dns);
+    IReadOnlyList<string> PreviousIpv6Dns,
+    bool WasDoHActive = false);
 
 public sealed record DnsApplyResult(
     bool Success,
@@ -40,3 +43,11 @@ public sealed record DnsSpeedTestResult(
     bool IsReachable,
     int LatencyMs,
     string? ErrorMessage);
+
+public sealed record DnsVerificationReport(
+    bool IsReachable,
+    bool IsDnsResolved,
+    bool IsDoHActive,
+    string? ResolverEndpoint,
+    string? DetectedLocationOrIsp,
+    string Summary);
